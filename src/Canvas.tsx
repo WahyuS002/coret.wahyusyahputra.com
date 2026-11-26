@@ -1,12 +1,12 @@
-import { CaptureUpdateAction, Excalidraw, convertToExcalidrawElements, getSceneVersion, newElementWith, restoreElements } from '@excalidraw/excalidraw';
+import { CaptureUpdateAction, Excalidraw, getSceneVersion, newElementWith } from '@excalidraw/excalidraw';
 import type { ExcalidrawElement, ExcalidrawImageElement, FileId } from '@excalidraw/excalidraw/element/types';
 import type { BinaryFileData, BinaryFiles, ExcalidrawImperativeAPI, NormalizedZoomValue } from '@excalidraw/excalidraw/types';
 import { useEffect, useReducer, useRef, useState } from 'react';
 import { explain, loadScene, saveScene, uploadFile, type Item, type Scene } from './api.ts';
 import { followOwners, type Part } from './explanations.ts';
-import { bounds, landOn, overlap, wrap } from './geometry.ts';
+import { landOn, overlap } from './geometry.ts';
 import { cropMark, pageOf, pageUnder, type PageData } from './crop.ts';
-import { ExplainSheet, NoteButton, NoteCovers } from './ExplainSheet.tsx';
+import { addRootNote, ExplainSheet, NoteButton, NoteCovers, type Sheet } from './ExplainSheet.tsx';
 import { Icon } from './Icon.tsx';
 import { pageElements, renderPage } from './pdf.ts';
 
@@ -62,7 +62,7 @@ export function Canvas({ item }: { item: Item }) {
 	const queue = useRef(Promise.resolve());
 	const container = useRef<HTMLDivElement>(null);
 	const area = useRef<HTMLDivElement>(null);
-	const [sheet, setSheet] = useState<string | null>(null); // the note whose conversation is open
+	const [sheet, setSheet] = useState<Sheet | null>(null); // the note whose conversation is open, or a Tanya AI question not yet asked
 	// With notes hidden, rereading means recalling each answer first. Remembered per canvas; notes revealed (or made) this visit stay shown until the canvas is left.
 	const [hidden, setHidden] = useState(() => {
 		try {
@@ -73,6 +73,10 @@ export function Canvas({ item }: { item: Item }) {
 	});
 	const [revealed, setRevealed] = useState(() => new Set<string>());
 	const reveal = (id: string) => setRevealed(shown => new Set(shown).add(id));
+	const open = (id: string) => {
+		reveal(id); // a note made or reached from the sheet is shown even with notes hidden
+		setSheet(id);
+	};
 	const cover = (id: string) => {
 		setSheet(open => (open === id ? null : open)); // its conversation holds the answer
 		setRevealed(shown => {
@@ -200,65 +204,39 @@ export function Canvas({ item }: { item: Item }) {
 		};
 	}, []);
 
-	async function explainSelection() {
+	/** The selected boxes, if the first sits on a page or image; otherwise says why not. Several boxes (Shift+klik) mark one phrase that wraps across lines. */
+	function selectedMarks() {
 		if (!api) return;
-		const elements: readonly ExcalidrawElement[] = api.getSceneElements();
 		const { selectedElementIds } = api.getAppState();
-		const selected = elements.filter(element => selectedElementIds[element.id]);
-		if (!selected.length) return setStatus('Pilih kotaknya dulu');
-		// Several boxes (Shift+klik) mark one phrase that wraps across lines; the first one owns the note and anchors the arrow.
-		const [box] = selected;
-		const target = pageUnder(api, box);
-		if (!target) return setStatus('Kotaknya harus di atas halaman atau gambar');
+		const selected = (api.getSceneElements() as readonly ExcalidrawElement[]).filter(element => selectedElementIds[element.id]);
+		if (!selected.length) return void setStatus('Pilih kotaknya dulu');
+		const target = pageUnder(api, selected[0]);
+		if (!target) return void setStatus('Kotaknya harus di atas halaman atau gambar');
+		return { selected, target };
+	}
 
+	async function explainSelection() {
+		const marks = selectedMarks();
+		if (!api || !marks) return;
 		setBusy(true);
 		setStatus('Bertanya ke DeepSeek…');
 		try {
-			const answer = await explain(await cropMark(api, selected, target));
-			const text = wrap(answer);
-
-			// Next to the page, level with the mark, moved down past any note already there.
-			const x = target.x + target.width + 80;
-			const height = text.split('\n').length * 25 + 30;
-			const all = bounds(selected);
-			let y = all.y + all.height / 2 - height / 2;
-			for (;;) {
-				const hit = api.getSceneElements().filter(element => overlap(element, { x, y, width: 320, height }) > 0);
-				if (!hit.length) break;
-				y = Math.max(...hit.map(element => element.y + element.height)) + 20;
-			}
-
-			const id = crypto.randomUUID();
-			reveal(id); // just asked: shown even with notes hidden
-			const start = { x: box.x + box.width, y: box.y + box.height / 2 };
-			// restoreElements moves the arrow's first point to 0,0 as Excalidraw expects; left as converted, dragging the note flings the arrow off-canvas
-			const arrowId = crypto.randomUUID();
-			const bindable = ['rectangle', 'ellipse', 'diamond'].includes(box.type);
-			const added = restoreElements(
-				convertToExcalidrawElements([
-					{ type: 'rectangle', id, x, y, roundness: { type: 3 }, label: { text, fontSize: 20, textAlign: 'left' }, customData: { owner: box.id, marks: selected.map(element => element.id), turns: [{ q: null, a: answer }] } },
-					{ type: 'arrow', id: arrowId, ...start, width: x - start.x, height: y + height / 2 - start.y, strokeColor: '#4a8fd6', opacity: 40, end: { id }, customData: { owner: id } },
-				], { regenerateIds: false }), // keep our ids: customData.owner and the start binding point at them
-				null,
-			).map(element =>
-				element.type === 'text' ? { ...element, customData: { owner: id } } // the note's label goes with the note
-				: element.id === arrowId && bindable ? { ...element, startBinding: { elementId: box.id, focus: 0, gap: 1 } } // arrow follows the mark when it moves
-				: element,
-			);
-			// Group the boxes so they move and delete together, unless they already share a group.
-			const group = crypto.randomUUID();
-			const grouped = new Map<string, ExcalidrawElement>(
-				selected.length > 1 && !box.groupIds.some(id => selected.every(element => element.groupIds.includes(id))) ? selected.map(element => [element.id, newElementWith(element, { groupIds: [...element.groupIds, group] })]) : [],
-			);
-			const first = grouped.get(box.id) ?? box;
-			const mark = bindable ? newElementWith(first, { boundElements: [...(first.boundElements ?? []), { type: 'arrow', id: arrowId }] }) : first;
-			api.updateScene({ elements: [...api.getSceneElementsIncludingDeleted().map(element => (element.id === box.id ? mark : (grouped.get(element.id) ?? element))), ...added], captureUpdate: CaptureUpdateAction.IMMEDIATELY });
+			const answer = await explain(await cropMark(api, marks.selected, marks.target));
+			reveal(await addRootNote(api, marks.selected.map(element => element.id), { q: null, a: answer }, false)); // just asked: shown even with notes hidden
 			setStatus('');
 		} catch (error) {
 			setStatus(`Gagal: ${(error as Error).message}`);
 		} finally {
 			setBusy(false);
 		}
+	}
+
+	/** Tanya AI: opens the sheet on the selected boxes; the note is made once the first question is answered. */
+	function askSelection() {
+		const marks = selectedMarks();
+		if (!marks) return;
+		setStatus('');
+		setSheet({ marks: marks.selected.map(element => element.id) });
 	}
 
 	if (!scene)
@@ -297,6 +275,9 @@ export function Canvas({ item }: { item: Item }) {
 							<button onClick={toggleHidden} className="grid size-9 place-items-center rounded-lg bg-paper text-ink-muted ring-1 ring-line-strong transition-colors duration-150 hover:bg-active hover:text-ink" title={hidden ? 'Tampilkan penjelasan' : 'Sembunyikan penjelasan'} aria-label={hidden ? 'Tampilkan penjelasan' : 'Sembunyikan penjelasan'} aria-pressed={hidden}>
 								<Icon name={hidden ? 'eyeOff' : 'eye'} />
 							</button>
+							<button onClick={askSelection} className="rounded-lg whitespace-nowrap bg-paper px-3.5 py-2 text-sm font-medium text-ink ring-1 ring-line-strong transition-colors duration-150 hover:bg-active" title="Kotakin bagian halaman, pilih kotaknya, lalu klik untuk bertanya dengan pertanyaanmu sendiri">
+								Tanya AI
+							</button>
 							<button onClick={explainSelection} disabled={busy} className="rounded-lg bg-ink px-3.5 py-2 text-sm font-medium text-paper transition-colors duration-150 hover:bg-ink/85 disabled:opacity-50" title="Kotakin bagian halaman, pilih kotaknya (Shift+klik untuk beberapa baris), lalu klik">
 								{busy ? '…' : 'Jelaskan'}
 							</button>
@@ -306,7 +287,7 @@ export function Canvas({ item }: { item: Item }) {
 				{api && hidden && <NoteCovers api={api} area={area} shown={revealed} onReveal={reveal} />}
 				{api && <NoteButton api={api} area={area} onOpen={setSheet} covered={id => hidden && !revealed.has(id)} onCover={hidden ? cover : undefined} />}
 			</div>
-			{api && sheet && <ExplainSheet key={sheet} api={api} noteId={sheet} onClose={() => setSheet(null)} />}
+			{api && sheet && <ExplainSheet key={typeof sheet === 'string' ? sheet : sheet.marks.join()} api={api} sheet={sheet} onOpen={open} onClose={() => setSheet(null)} />}
 		</div>
 	);
 }
@@ -341,7 +322,7 @@ function PageJump({ api }: { api: ExcalidrawImperativeAPI }) {
 	}
 
 	return (
-		<label className="flex h-9 items-center gap-1 rounded-lg bg-paper px-2.5 text-sm text-ink-muted tabular-nums ring-1 ring-line-strong" title="Ketik nomor halaman, lalu Enter">
+		<label className="flex h-9 items-center whitespace-nowrap gap-1 rounded-lg bg-paper px-2.5 text-sm text-ink-muted tabular-nums ring-1 ring-line-strong" title="Ketik nomor halaman, lalu Enter">
 			<input
 				value={draft ?? String(last.current)}
 				onChange={event => setDraft(event.target.value)}

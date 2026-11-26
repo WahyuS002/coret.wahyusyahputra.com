@@ -21,4 +21,12 @@ assert.deepEqual(result(scene(true, {}, { isDeleted: true })), {});
 assert.deepEqual(result(scene(true)), {});
 // mark gone for good (not in the scene) counts as deleted
 assert.deepEqual(result(scene(true).slice(1)), { note: true, text: true, arrow: true });
+// a branch (note owned by a note) goes with its parent, and comes back with it on undo
+const tree = (mark: boolean, branch: Part['customData'] & { isDeleted?: boolean } = {}): Part[] => [
+	...scene(mark, mark ? {} : { isDeleted: true, cascaded: true }),
+	{ id: 'branch', isDeleted: branch.isDeleted ?? false, customData: { owner: 'note', cascaded: branch.cascaded } },
+	{ id: 'branchText', isDeleted: branch.isDeleted ?? false, customData: { owner: 'branch', cascaded: branch.cascaded } },
+];
+assert.deepEqual(result(tree(true).map(part => (part.id === 'note' ? { ...part, isDeleted: true } : part))), { text: true, arrow: true, branch: true, branchText: true });
+assert.deepEqual(result(tree(true, { isDeleted: true, cascaded: true })), { branch: false, branchText: false });
 console.log('explanations ok');
